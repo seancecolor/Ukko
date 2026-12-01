@@ -237,8 +237,9 @@ defmodule UkkoWeb.EventController do
     timezone = Map.get(params, "timezone")
     edit_scope = Map.get(params, "edit_scope")
     recurrence_id = Map.get(params, "recurrence_id") || Map.get(params, "occurrence_start")
-    attendees = ICal.normalize_attendees(Map.get(params, "attendees") || [])
+    attendees = ICal.normalize_attendees_with_meta(Map.get(params, "attendees") || [])
     create_zoom = truthy?(Map.get(params, "create_zoom", false))
+    suppress_invite_reply = truthy?(Map.get(params, "suppress_invite_reply", false))
 
     if is_nil(title) or String.trim(to_string(title)) == "" or is_nil(start_iso) do
       conn
@@ -259,12 +260,19 @@ defmodule UkkoWeb.EventController do
       }
 
       is_update = success_status == :ok
-      sync_zoom_on_update = is_update and edit_scope != "single"
+      sync_zoom_on_update = is_update and edit_scope != "single" and not suppress_invite_reply
 
       with {:ok, enriched_attrs, zoom_update_task} <-
              prepare_zoom_for_save(base_attrs, create_zoom, sync_zoom_on_update),
            {:ok, saved_uid, final_attendees} <-
-             persist_event_save(uid, enriched_attrs, is_update, edit_scope, recurrence_id) do
+             persist_event_save(
+               uid,
+               enriched_attrs,
+               is_update,
+               edit_scope,
+               recurrence_id,
+               not suppress_invite_reply
+             ) do
         zoom_warning = await_zoom_update_warning(zoom_update_task)
 
         is_rec =
@@ -318,15 +326,17 @@ defmodule UkkoWeb.EventController do
     end
   end
 
-  defp persist_event_save(uid, enriched_attrs, true, edit_scope, recurrence_id)
+  defp persist_event_save(uid, enriched_attrs, true, edit_scope, recurrence_id, schedule_reply)
        when edit_scope in ["single", "following"] do
-    case CalDAV.get_event_resource(uid) do
+    put_opts = [schedule_reply: schedule_reply]
+
+    case CalDAV.get_event_resource(uid, force_fresh: true) do
       {:ok, %{url: resource_url, ics: raw_ics} = res} ->
         dup_urls = Map.get(res, :duplicate_urls, [])
 
         case ICal.apply_recurring_edit(raw_ics, edit_scope, recurrence_id, enriched_attrs) do
           {:single_put, updated_ics, final_attendees} ->
-            case CalDAV.put_raw_ics_to_url(resource_url, updated_ics, uid) do
+            case CalDAV.put_raw_ics_to_url(resource_url, updated_ics, uid, put_opts) do
               :ok ->
                 CalDAV.delete_resource_urls(dup_urls)
                 {:ok, uid, final_attendees}
@@ -336,8 +346,8 @@ defmodule UkkoWeb.EventController do
             end
 
           {:split_put, truncated_ics, new_uid, new_series_ics, final_attendees} ->
-            with :ok <- CalDAV.put_raw_ics_to_url(resource_url, truncated_ics, uid),
-                 {:ok, ^new_uid} <- CalDAV.put_raw_ics(new_uid, new_series_ics) do
+            with :ok <- CalDAV.put_raw_ics_to_url(resource_url, truncated_ics, uid, put_opts),
+                 {:ok, ^new_uid} <- CalDAV.put_raw_ics(new_uid, new_series_ics, put_opts) do
               CalDAV.delete_resource_urls(dup_urls)
               {:ok, new_uid, final_attendees}
             end
@@ -347,7 +357,7 @@ defmodule UkkoWeb.EventController do
         final_attendees = ICal.reset_attendees_to_pending(enriched_attrs.attendees)
         updated_attrs = %{enriched_attrs | attendees: final_attendees}
 
-        case CalDAV.put_event(updated_attrs) do
+        case CalDAV.put_event(updated_attrs, put_opts) do
           {:ok, saved_uid} -> {:ok, saved_uid, final_attendees}
           {:error, reason} -> {:error, reason}
         end
@@ -357,13 +367,15 @@ defmodule UkkoWeb.EventController do
     end
   end
 
-  defp persist_event_save(uid, enriched_attrs, true, _edit_scope, _recurrence_id) do
-    case CalDAV.get_event_resource(uid) do
+  defp persist_event_save(uid, enriched_attrs, true, _edit_scope, _recurrence_id, schedule_reply) do
+    put_opts = [schedule_reply: schedule_reply]
+
+    case CalDAV.get_event_resource(uid, force_fresh: true) do
       {:ok, %{url: resource_url, ics: raw_ics} = res} ->
         dup_urls = Map.get(res, :duplicate_urls, [])
         {ics_payload, final_attendees} = ICal.prepare_single_event_update(raw_ics, enriched_attrs)
 
-        case CalDAV.put_raw_ics_to_url(resource_url, ics_payload, uid) do
+        case CalDAV.put_raw_ics_to_url(resource_url, ics_payload, uid, put_opts) do
           :ok ->
             CalDAV.delete_resource_urls(dup_urls)
             {:ok, uid, final_attendees}
@@ -376,18 +388,18 @@ defmodule UkkoWeb.EventController do
         final_attendees = ICal.reset_attendees_to_pending(enriched_attrs.attendees)
         updated_attrs = %{enriched_attrs | attendees: final_attendees}
 
-        case CalDAV.put_event(updated_attrs) do
+        case CalDAV.put_event(updated_attrs, put_opts) do
           {:ok, saved_uid} -> {:ok, saved_uid, final_attendees}
           {:error, reason} -> {:error, reason}
         end
     end
   end
 
-  defp persist_event_save(_uid, enriched_attrs, false, _edit_scope, _recurrence_id) do
+  defp persist_event_save(_uid, enriched_attrs, false, _edit_scope, _recurrence_id, schedule_reply) do
     final_attendees = ICal.reset_attendees_to_pending(enriched_attrs.attendees)
     new_attrs = %{enriched_attrs | attendees: final_attendees}
 
-    case CalDAV.put_event(new_attrs) do
+    case CalDAV.put_event(new_attrs, schedule_reply: schedule_reply) do
       {:ok, saved_uid} -> {:ok, saved_uid, final_attendees}
       {:error, reason} -> {:error, reason}
     end

@@ -10,25 +10,29 @@ defmodule Ukko.FastCache do
   @table :ukko_fast_cache
   @caldav_key :primary_caldav_parsed
   @caldav_resources_key :primary_caldav_resources
+  @itip_replies_key :primary_itip_replies
   @contacts_key :carddav_contacts
+  @default_max_stale_seconds 90
 
   def start_link(_opts) do
     GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
   end
 
   @doc """
-  Fetches `key` from ETS with Stale-While-Revalidate semantics:
+  Fetches `key` from ETS with bounded Stale-While-Revalidate semantics:
   - Fresh hit (`now < fresh_until`): returns `{:ok, value}` in <0.1 ms.
-  - Stale hit (`now >= fresh_until` and `force_refresh == false`): immediately returns
-    `{:ok, stale_value}` and spawns a single deduplicated background task to refresh ETS.
-  - Cold miss or `force_refresh == true`: runs `fetcher.()` synchronously and caches `{:ok, val}`.
+  - Bounded stale hit (`fresh_until <= now < fresh_until + max_stale_seconds` and `force_refresh == false`):
+    immediately returns `{:ok, stale_value}` and spawns a single deduplicated background refresh.
+  - Expired stale (`now >= fresh_until + max_stale_seconds`), cold miss, or `force_refresh == true`:
+    runs `fetcher.()` synchronously so opening the app after being away never serves old RSVP statuses.
   """
-  def fetch_swr(key, soft_ttl_seconds, force_refresh \\ false, fetcher)
+  def fetch_swr(key, soft_ttl_seconds, force_refresh \\ false, fetcher, opts \\ [])
       when is_integer(soft_ttl_seconds) and is_function(fetcher, 0) do
     if :ets.whereis(@table) == :undefined do
       fetcher.()
     else
       now = System.system_time(:second)
+      max_stale = Keyword.get(opts, :max_stale_seconds, @default_max_stale_seconds)
 
       if force_refresh do
         run_and_store(key, soft_ttl_seconds, now, fetcher)
@@ -37,11 +41,11 @@ defmodule Ukko.FastCache do
           [{^key, val, fresh_until}] when fresh_until > now ->
             {:ok, val}
 
-          [{^key, stale_val, _expired_at}] ->
+          [{^key, stale_val, fresh_until}] when now < fresh_until + max_stale ->
             trigger_background_refresh(key, soft_ttl_seconds, fetcher)
             {:ok, stale_val}
 
-          [] ->
+          _ ->
             run_and_store(key, soft_ttl_seconds, now, fetcher)
         end
       end
@@ -138,9 +142,29 @@ defmodule Ukko.FastCache do
   def caldav_key, do: @caldav_key
   def contacts_key, do: @contacts_key
 
+  def put_itip_replies(reply_index) when is_map(reply_index) do
+    if :ets.whereis(@table) != :undefined do
+      :ets.insert(@table, {@itip_replies_key, reply_index, System.system_time(:second)})
+    end
+
+    :ok
+  end
+
+  def get_itip_replies do
+    if :ets.whereis(@table) == :undefined do
+      %{}
+    else
+      case :ets.lookup(@table, @itip_replies_key) do
+        [{@itip_replies_key, map, _ts}] when is_map(map) -> map
+        _ -> %{}
+      end
+    end
+  end
+
   def invalidate_caldav do
     delete(@caldav_key)
     delete(@caldav_resources_key)
+    delete(@itip_replies_key)
   end
 
   def invalidate_contacts, do: delete(@contacts_key)

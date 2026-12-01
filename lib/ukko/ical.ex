@@ -289,6 +289,8 @@ defmodule Ukko.ICal do
         dtend_info = parse_dt_prop(Map.get(props, "DTEND"), vtimezones)
         duration_sec = parse_duration_seconds(get_prop_raw(props, "DURATION"))
         recurrence_id = parse_dt_prop(Map.get(props, "RECURRENCE-ID"), vtimezones)
+        sequence = parse_int(get_prop_raw(props, "SEQUENCE"), 0) || 0
+        last_modified = get_prop_raw(props, "LAST-MODIFIED") || get_prop_raw(props, "DTSTAMP") || ""
 
         exdates =
           exdate_props
@@ -315,6 +317,8 @@ defmodule Ukko.ICal do
           rrule: parse_rrule_map(rrule_str),
           rrule_raw: String.trim(rrule_str || ""),
           recurrence_id: recurrence_id,
+          sequence: sequence,
+          last_modified: String.trim(last_modified),
           exdates: exdates,
           organizer: organizer,
           attendees: Enum.reverse(attendees)
@@ -344,7 +348,7 @@ defmodule Ukko.ICal do
         true ->
           case split_prop_line(line) do
             {key_and_params, value} ->
-              [prop_name | params] = String.split(key_and_params, ";")
+              [prop_name | params] = split_outside_quotes(key_and_params, ?;)
               key = String.upcase(String.trim(prop_name))
 
               cond do
@@ -404,10 +408,16 @@ defmodule Ukko.ICal do
       name = if cn == "" or String.downcase(cn) == String.downcase(email), do: "", else: cn
 
       if is_attendee do
+        raw_partstat =
+          (Map.get(param_map, "PARTSTAT") || "NEEDS-ACTION")
+          |> String.trim()
+          |> String.trim("\"")
+          |> String.upcase()
+
         %{
           name: name,
           email: email,
-          status: Map.get(param_map, "PARTSTAT") || "NEEDS-ACTION",
+          status: if(raw_partstat == "", do: "NEEDS-ACTION", else: raw_partstat),
           role: Map.get(param_map, "ROLE") || "REQ-PARTICIPANT"
         }
       else
@@ -416,6 +426,249 @@ defmodule Ukko.ICal do
           email: email
         }
       end
+    end
+  end
+
+  @doc """
+  Parses a list of raw iTIP `.ics` payloads (from CalDAV `schedule-inbox` and/or JMAP `METHOD:REPLY`
+  emails) into a lookup index `%{{uid, lower_email} => [reply_entry, ...]}` sorted newest-first.
+  """
+  def parse_itip_replies(ics_blobs) when is_list(ics_blobs) do
+    ics_blobs
+    |> Enum.flat_map(&extract_reply_entries_from_ics/1)
+    |> Enum.group_by(fn entry -> {entry.uid, entry.lower_email} end)
+    |> Map.new(fn {key, entries} ->
+      sorted =
+        Enum.sort_by(
+          entries,
+          fn e -> {e.dtstamp, e.sequence} end,
+          :desc
+        )
+
+      {key, sorted}
+    end)
+  end
+
+  def parse_itip_replies(_), do: %{}
+
+  defp extract_reply_entries_from_ics(ics_text) when is_binary(ics_text) do
+    unfolded = unfold(ics_text)
+
+    is_reply =
+      case Regex.run(~r/^METHOD(?:;[^:]*)?:(.*)$/im, unfolded, capture: :all_but_first) do
+        [m] -> String.upcase(String.trim(m)) == "REPLY"
+        _ -> false
+      end
+
+    if not is_reply do
+      []
+    else
+      vtimezones = parse_vtimezones(unfolded)
+
+      unfolded
+      |> extract_component_blocks("VEVENT")
+      |> Enum.flat_map(fn block ->
+        {props, _exdates, _org, attendees} = extract_vevent_all_props(block)
+        uid = get_prop_text(props, "UID")
+
+        if is_nil(uid) or uid == "" do
+          []
+        else
+          dtstart_info = parse_dt_prop(Map.get(props, "DTSTART"), vtimezones)
+          rec_id_info = parse_dt_prop(Map.get(props, "RECURRENCE-ID"), vtimezones)
+          rec_key = if is_nil(rec_id_info), do: :master, else: recurrence_match_key(rec_id_info)
+          seq = parse_int(get_prop_raw(props, "SEQUENCE"), 0) || 0
+          dtstamp = String.trim(get_prop_raw(props, "DTSTAMP") || get_prop_raw(props, "LAST-MODIFIED") || "")
+
+          attendees
+          |> Enum.filter(fn att ->
+            att.status in ["ACCEPTED", "DECLINED", "TENTATIVE"]
+          end)
+          |> Enum.map(fn att ->
+            %{
+              uid: uid,
+              lower_email: String.downcase(String.trim(att.email)),
+              email: att.email,
+              name: att.name,
+              status: att.status,
+              rec_key: rec_key,
+              dtstart: dtstart_info,
+              sequence: seq,
+              dtstamp: dtstamp
+            }
+          end)
+        end
+      end)
+    end
+  rescue
+    _ -> []
+  end
+
+  defp extract_reply_entries_from_ics(_), do: []
+
+  @doc """
+  Merges parsed iTIP `METHOD:REPLY` attendee statuses onto `{vtimezones, raw_vevents, recurrence_overrides}`.
+  Returns `{updated_parsed_cal, repaired_by_uid}` where `repaired_by_uid` is `%{uid => %{lower_email => status}}`
+  for any master/single VEVENT whose `NEEDS-ACTION` status was upgraded by a valid client reply.
+  """
+  def merge_itip_replies_into_parsed(
+        {vtimezones, raw_vevents, recurrence_overrides} = parsed_cal,
+        reply_index
+      )
+      when is_map(reply_index) do
+    if map_size(reply_index) == 0 do
+      {parsed_cal, %{}}
+    else
+      {updated_vevents, repaired_by_uid} =
+        Enum.map_reduce(raw_vevents, %{}, fn ev, repaired_acc ->
+          if ev.attendees == [] do
+            {ev, repaired_acc}
+          else
+            ev_rec_key =
+              if is_nil(ev.recurrence_id), do: :master, else: recurrence_match_key(ev.recurrence_id)
+
+            {next_attendees, uid_repairs} =
+              Enum.map_reduce(ev.attendees, %{}, fn att, att_repairs ->
+                lower = String.downcase(String.trim(att.email))
+                candidates = Map.get(reply_index, {ev.uid, lower}, [])
+
+                matching_reply =
+                  Enum.find(candidates, fn r ->
+                    r.rec_key == ev_rec_key or (ev_rec_key == :master and r.rec_key == :master)
+                  end)
+
+                case matching_reply do
+                  nil ->
+                    {att, att_repairs}
+
+                  reply ->
+                    if should_apply_itip_reply?(ev, att, reply) do
+                      next_name = if att.name == "" and reply.name != "", do: reply.name, else: att.name
+                      updated_att = %{att | status: reply.status, name: next_name}
+
+                      next_repairs =
+                        if is_nil(ev.recurrence_id) and updated_att.status != att.status do
+                          Map.put(att_repairs, lower, updated_att.status)
+                        else
+                          att_repairs
+                        end
+
+                      {updated_att, next_repairs}
+                    else
+                      {att, att_repairs}
+                    end
+                end
+              end)
+
+            next_repaired_acc =
+              if map_size(uid_repairs) > 0 do
+                Map.update(repaired_acc, ev.uid, uid_repairs, &Map.merge(&1, uid_repairs))
+              else
+                repaired_acc
+              end
+
+            {%{ev | attendees: next_attendees}, next_repaired_acc}
+          end
+        end)
+
+      {{vtimezones, updated_vevents, recurrence_overrides}, repaired_by_uid}
+    end
+  end
+
+  defp should_apply_itip_reply?(ev, att, reply) do
+    same_start = same_dtstart_instant?(ev.dtstart, reply.dtstart)
+    ev_seq = Map.get(ev, :sequence, 0) || 0
+    ev_mod = Map.get(ev, :last_modified, "") || ""
+
+    cond do
+      att.status == reply.status ->
+        false
+
+      att.status == "NEEDS-ACTION" ->
+        same_start or
+          (is_nil(reply.dtstart) and reply.sequence > 0 and reply.sequence >= ev_seq) or
+          (reply.dtstamp != "" and ev_mod != "" and reply.dtstamp >= ev_mod)
+
+      true ->
+        # Client changed RSVP (e.g. TENTATIVE -> ACCEPTED or ACCEPTED -> DECLINED) after last event save
+        same_start and reply.dtstamp != "" and (ev_mod == "" or reply.dtstamp >= ev_mod)
+    end
+  end
+
+  defp same_dtstart_instant?({:date, %Date{} = d1}, {:date, %Date{} = d2}), do: d1 == d2
+
+  defp same_dtstart_instant?({_, %DateTime{} = dt1, _, _}, {_, %DateTime{} = dt2, _, _}) do
+    abs(DateTime.diff(dt1, dt2, :second)) < 60
+  end
+
+  defp same_dtstart_instant?(_, _), do: false
+
+  @doc """
+  Patches `PARTSTAT=...` in-place on `ATTENDEE` lines of a raw `.ics` document for the given
+  `%{lower_email => new_status}` map without altering `SEQUENCE` or triggering re-invites.
+  """
+  def patch_ics_partstat(raw_ics, status_by_email)
+      when is_binary(raw_ics) and is_map(status_by_email) do
+    if map_size(status_by_email) == 0 do
+      raw_ics
+    else
+      unfolded = unfold(raw_ics)
+
+      unfolded
+      |> :binary.split(["\r\n", "\n"], [:global])
+      |> Enum.map(fn line ->
+        if Regex.match?(~r/^ATTENDEE(?:;|:)/i, String.trim(line)) do
+          rewrite_attendee_line_partstat(line, status_by_email)
+        else
+          line
+        end
+      end)
+      |> Enum.join("\r\n")
+    end
+  end
+
+  defp rewrite_attendee_line_partstat(line, status_by_email) do
+    case split_prop_line(line) do
+      {key_and_params, value} ->
+        lower_email =
+          value
+          |> String.trim()
+          |> String.replace(~r/^mailto:/i, "")
+          |> String.trim()
+          |> String.downcase()
+
+        case Map.get(status_by_email, lower_email) do
+          nil ->
+            line
+
+          new_status ->
+            [prop_name | params] = split_outside_quotes(key_and_params, ?;)
+
+            {updated_params, found_partstat} =
+              Enum.map_reduce(params, false, fn param, found ->
+                case String.split(param, "=", parts: 2) do
+                  [k, _v] ->
+                    if String.upcase(String.trim(k)) == "PARTSTAT" do
+                      {"PARTSTAT=#{new_status}", true}
+                    else
+                      {param, found}
+                    end
+
+                  _ ->
+                    {param, found}
+                end
+              end)
+
+            final_params =
+              if found_partstat,
+                do: updated_params,
+                else: ["PARTSTAT=#{new_status}" | updated_params]
+
+            Enum.join([prop_name | final_params], ";") <> ":" <> value
+        end
+
+      :error ->
+        line
     end
   end
 
@@ -1312,6 +1565,31 @@ defmodule Ukko.ICal do
     Calendar.strftime(dt, "%Y-%m-%dT%H:%M:%SZ")
   end
 
+  # Splits a string on `delimiter_byte` (e.g. `?;`) only when outside double quotes `"..."`.
+  defp split_outside_quotes(str, delimiter_byte) when is_binary(str) do
+    do_split_outside_quotes(str, delimiter_byte, 0, 0, false, [])
+  end
+
+  defp do_split_outside_quotes(str, _delim, start_idx, idx, _in_quotes, acc)
+       when idx >= byte_size(str) do
+    last = binary_part(str, start_idx, byte_size(str) - start_idx)
+    Enum.reverse([last | acc])
+  end
+
+  defp do_split_outside_quotes(str, delim, start_idx, idx, in_quotes, acc) do
+    case :binary.at(str, idx) do
+      ?" ->
+        do_split_outside_quotes(str, delim, start_idx, idx + 1, not in_quotes, acc)
+
+      ^delim when not in_quotes ->
+        seg = binary_part(str, start_idx, idx - start_idx)
+        do_split_outside_quotes(str, delim, idx + 1, idx + 1, false, [seg | acc])
+
+      _ ->
+        do_split_outside_quotes(str, delim, start_idx, idx + 1, in_quotes, acc)
+    end
+  end
+
   # Splits an iCalendar property line on the first `:` that is outside double quotes `"..."`.
   defp split_prop_line(line) when is_binary(line) do
     do_split_prop_line(line, 0, false)
@@ -1544,8 +1822,65 @@ defmodule Ukko.ICal do
   end
 
   @doc """
-  Builds an updated `.ics` payload for an existing non-recurring event, incrementing
-  `SEQUENCE` and resetting invitees to `"NEEDS-ACTION"` (Pending) whenever event details change.
+  Reconciles incoming `new_attendees` with `existing_attendees` from the live CalDAV VEVENT:
+  - If `schedule_changed?` is `true` (start/end time or recurrence rule changed), resets non-organizer
+    attendees to `"NEEDS-ACTION"` (unless explicitly overridden via `manual_status: true` in this save).
+  - If `schedule_changed?` is `false` (only title, description, Zoom/location, or attendee list changed),
+    preserves each existing attendee's server-side `PARTSTAT` (`ACCEPTED`, `DECLINED`, `TENTATIVE`) so
+    client email acceptances are never wiped out by stale browser state or non-time edits.
+  """
+  def reconcile_attendees_for_update(existing_attendees, new_attendees, schedule_changed?, organizer_email \\ nil) do
+    org_down =
+      organizer_email
+      |> to_string()
+      |> String.trim()
+      |> String.replace(~r/^mailto:/i, "")
+      |> String.downcase()
+
+    existing_by_email =
+      (existing_attendees || [])
+      |> normalize_attendees()
+      |> Map.new(fn att -> {String.downcase(att.email), att} end)
+
+    new_attendees
+    |> normalize_attendees_with_meta()
+    |> Enum.map(fn att ->
+      lower = String.downcase(att.email)
+      existing = Map.get(existing_by_email, lower)
+
+      status =
+        cond do
+          org_down != "" and lower == org_down ->
+            "ACCEPTED"
+
+          att.manual_status ->
+            att.status
+
+          schedule_changed? ->
+            "NEEDS-ACTION"
+
+          not is_nil(existing) and existing.status != "NEEDS-ACTION" ->
+            existing.status
+
+          true ->
+            att.status
+        end
+
+      next_name =
+        if att.name == "" and not is_nil(existing) and existing.name != "" do
+          existing.name
+        else
+          att.name
+        end
+
+      %{name: next_name, email: att.email, status: status}
+    end)
+  end
+
+  @doc """
+  Builds an updated `.ics` payload for an existing non-recurring event, preserving server-side
+  `PARTSTAT` (`ACCEPTED` / `DECLINED` / `TENTATIVE`) when only non-schedule fields change, and
+  resetting invitees to `"NEEDS-ACTION"` only when the event's date/time or recurrence rule changes.
   Returns `{updated_ics, final_attendees}`.
   """
   def prepare_single_event_update(raw_ics, new_attrs)
@@ -1568,17 +1903,22 @@ defmodule Ukko.ICal do
       [first_inner | _] ->
         existing_ev = parse_raw_vevent(first_inner, vtimezones)
         {existing_props, _, _, _} = extract_vevent_all_props(first_inner)
-        next_seq = (parse_int(get_prop_raw(existing_props, "SEQUENCE"), 0) || 0) + 1
+        cur_seq = parse_int(get_prop_raw(existing_props, "SEQUENCE"), 0) || 0
+        details_changed = single_event_details_changed?(existing_ev, new_attrs)
+        schedule_changed = single_event_schedule_changed?(existing_ev, new_attrs)
+        next_seq = if details_changed, do: cur_seq + 1, else: cur_seq
         existing_created = non_empty_trimmed(get_prop_raw(existing_props, "CREATED"))
 
         {org_email, org_name} = resolve_organizer_meta(existing_ev, new_attrs)
+        existing_atts = if existing_ev, do: Map.get(existing_ev, :attendees, []), else: []
 
         final_attendees =
-          if single_event_details_changed?(existing_ev, new_attrs) do
-            reset_attendees_to_pending(Map.get(new_attrs, :attendees) || [], org_email)
-          else
-            normalize_attendees(Map.get(new_attrs, :attendees) || [])
-          end
+          reconcile_attendees_for_update(
+            existing_atts,
+            Map.get(new_attrs, :attendees) || [],
+            schedule_changed,
+            org_email
+          )
 
         existing_tzid = if existing_ev, do: extract_dtstart_tzid(existing_ev.dtstart), else: nil
         effective_tzid = choose_effective_tzid(Map.get(new_attrs, :timezone), existing_tzid, new_attrs.start)
@@ -1676,21 +2016,35 @@ defmodule Ukko.ICal do
               master_seq
             end
 
-          next_seq = max(master_seq, override_seq) + 1
-          {org_email, org_name} = resolve_organizer_meta(matching_override_ev || master_ev, new_attrs)
+          ref_ev = matching_override_ev || master_ev
+          details_changed =
+            recurring_occurrence_changed?(
+              master_ev,
+              matching_override_ev,
+              scope,
+              target_rec_iso,
+              new_attrs
+            )
+
+          schedule_changed =
+            recurring_occurrence_schedule_changed?(
+              master_ev,
+              matching_override_ev,
+              scope,
+              target_rec_iso,
+              new_attrs
+            )
+
+          next_seq = if details_changed, do: max(master_seq, override_seq) + 1, else: max(master_seq, override_seq)
+          {org_email, org_name} = resolve_organizer_meta(ref_ev, new_attrs)
 
           final_attendees =
-            if recurring_occurrence_changed?(
-                 master_ev,
-                 matching_override_ev,
-                 scope,
-                 target_rec_iso,
-                 new_attrs
-               ) do
-              reset_attendees_to_pending(Map.get(new_attrs, :attendees) || [], org_email)
-            else
-              normalize_attendees(Map.get(new_attrs, :attendees) || [])
-            end
+            reconcile_attendees_for_update(
+              Map.get(ref_ev, :attendees, []),
+              Map.get(new_attrs, :attendees) || [],
+              schedule_changed,
+              org_email
+            )
 
           master_tzid = extract_dtstart_tzid(master_ev.dtstart)
 
@@ -1998,45 +2352,44 @@ defmodule Ukko.ICal do
     {org_email, org_name}
   end
 
+  defp single_event_schedule_changed?(nil, _new_attrs), do: true
+
+  defp single_event_schedule_changed?(existing_ev, new_attrs) do
+    new_rrule = sanitize_rrule(Map.get(new_attrs, :rrule))
+    old_rrule = sanitize_rrule(Map.get(existing_ev, :rrule_raw))
+
+    old_rrule != new_rrule or
+      not same_event_span?(
+        existing_ev.dtstart,
+        existing_ev.dtend,
+        existing_ev.duration_sec,
+        new_attrs.start,
+        new_attrs.end
+      )
+  end
+
   defp single_event_details_changed?(nil, _new_attrs), do: true
 
   defp single_event_details_changed?(existing_ev, new_attrs) do
     new_title = String.trim(to_string(Map.get(new_attrs, :title) || ""))
     new_loc = String.trim(to_string(Map.get(new_attrs, :location) || ""))
     new_desc = String.trim(to_string(Map.get(new_attrs, :description) || ""))
-    new_rrule = sanitize_rrule(Map.get(new_attrs, :rrule))
-    old_rrule = sanitize_rrule(Map.get(existing_ev, :rrule_raw))
 
-    text_or_rrule_changed =
+    text_changed =
       String.trim(existing_ev.summary || "") != new_title or
         String.trim(existing_ev.location || "") != new_loc or
-        String.trim(existing_ev.description || "") != new_desc or
-        old_rrule != new_rrule
+        String.trim(existing_ev.description || "") != new_desc
 
-    if text_or_rrule_changed do
-      true
-    else
-      not same_event_span?(existing_ev.dtstart, existing_ev.dtend, existing_ev.duration_sec, new_attrs.start, new_attrs.end)
-    end
+    text_changed or single_event_schedule_changed?(existing_ev, new_attrs)
   end
 
-  defp recurring_occurrence_changed?(master_ev, matching_override_ev, scope, target_rec_iso, new_attrs) do
-    ref_ev = matching_override_ev || master_ev
-    new_title = String.trim(to_string(Map.get(new_attrs, :title) || ""))
-    new_loc = String.trim(to_string(Map.get(new_attrs, :location) || ""))
-    new_desc = String.trim(to_string(Map.get(new_attrs, :description) || ""))
-
+  defp recurring_occurrence_schedule_changed?(master_ev, matching_override_ev, scope, target_rec_iso, new_attrs) do
     rrule_changed =
       scope == "following" and
         sanitize_rrule(Map.get(new_attrs, :rrule)) != sanitize_rrule(Map.get(master_ev, :rrule_raw))
 
-    text_changed =
-      String.trim(ref_ev.summary || "") != new_title or
-        String.trim(ref_ev.location || "") != new_loc or
-        String.trim(ref_ev.description || "") != new_desc
-
     cond do
-      rrule_changed or text_changed ->
+      rrule_changed ->
         true
 
       not is_nil(matching_override_ev) ->
@@ -2051,6 +2404,27 @@ defmodule Ukko.ICal do
       true ->
         not same_occurrence_span?(master_ev, target_rec_iso, new_attrs.start, new_attrs.end)
     end
+  end
+
+  defp recurring_occurrence_changed?(master_ev, matching_override_ev, scope, target_rec_iso, new_attrs) do
+    ref_ev = matching_override_ev || master_ev
+    new_title = String.trim(to_string(Map.get(new_attrs, :title) || ""))
+    new_loc = String.trim(to_string(Map.get(new_attrs, :location) || ""))
+    new_desc = String.trim(to_string(Map.get(new_attrs, :description) || ""))
+
+    text_changed =
+      String.trim(ref_ev.summary || "") != new_title or
+        String.trim(ref_ev.location || "") != new_loc or
+        String.trim(ref_ev.description || "") != new_desc
+
+    text_changed or
+      recurring_occurrence_schedule_changed?(
+        master_ev,
+        matching_override_ev,
+        scope,
+        target_rec_iso,
+        new_attrs
+      )
   end
 
   defp same_event_span?({:date, %Date{} = old_s}, old_dtend, _dur_sec, new_start_iso, new_end_iso) do
@@ -2705,6 +3079,18 @@ defmodule Ukko.ICal do
   """
   def normalize_attendees(list) when is_list(list) do
     list
+    |> normalize_attendees_with_meta()
+    |> Enum.map(&Map.delete(&1, :manual_status))
+  end
+
+  def normalize_attendees(_), do: []
+
+  @doc """
+  Normalizes attendees while preserving `:manual_status` (`true` when the user explicitly toggled
+  an invitee's RSVP badge in the UI).
+  """
+  def normalize_attendees_with_meta(list) when is_list(list) do
+    list
     |> Enum.map(fn
       att when is_map(att) ->
         email =
@@ -2724,7 +3110,16 @@ defmodule Ukko.ICal do
           |> String.upcase()
           |> String.trim()
 
-        %{name: name, email: email, status: if(status == "", do: "NEEDS-ACTION", else: status)}
+        manual =
+          att[:manual_status] == true or att["manual_status"] == true or
+            att[:manualStatus] == true or att["manualStatus"] == true
+
+        %{
+          name: name,
+          email: email,
+          status: if(status == "", do: "NEEDS-ACTION", else: status),
+          manual_status: manual
+        }
 
       att when is_binary(att) ->
         trimmed = String.trim(att)
@@ -2734,32 +3129,34 @@ defmodule Ukko.ICal do
             %{
               name: String.trim(name_part, " \""),
               email: String.trim(email_part),
-              status: "NEEDS-ACTION"
+              status: "NEEDS-ACTION",
+              manual_status: false
             }
 
           _ ->
-            %{name: "", email: trimmed, status: "NEEDS-ACTION"}
+            %{name: "", email: trimmed, status: "NEEDS-ACTION", manual_status: false}
         end
 
       _ ->
-        %{name: "", email: "", status: "NEEDS-ACTION"}
+        %{name: "", email: "", status: "NEEDS-ACTION", manual_status: false}
     end)
     |> Enum.filter(fn %{email: email} -> email != "" and String.contains?(email, "@") end)
     |> Enum.uniq_by(fn %{email: email} -> String.downcase(email) end)
   end
 
-  def normalize_attendees(_), do: []
+  def normalize_attendees_with_meta(_), do: []
 
   defp build_participant_lines(_organizer_email, _organizer_name, []), do: []
 
   defp build_participant_lines(organizer_email, organizer_name, attendees) do
     org_trimmed = String.trim(to_string(organizer_email))
+    org_down = String.downcase(org_trimmed)
     org_name_trimmed = String.trim(to_string(organizer_name))
 
     organizer_lines =
       if org_trimmed != "" and String.contains?(org_trimmed, "@") do
         org_cn =
-          if org_name_trimmed != "" and String.downcase(org_name_trimmed) != String.downcase(org_trimmed) do
+          if org_name_trimmed != "" and String.downcase(org_name_trimmed) != org_down do
             safe_org = String.replace(org_name_trimmed, "\"", "'")
             ~s(;CN="#{safe_org}")
           else
@@ -2781,9 +3178,18 @@ defmodule Ukko.ICal do
             ""
           end
 
-        partstat = if is_binary(status) and status != "", do: status, else: "NEEDS-ACTION"
+        is_org = org_down != "" and String.downcase(String.trim(email)) == org_down
 
-        "ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=#{partstat};RSVP=TRUE#{cn_param}:mailto:#{email}"
+        partstat =
+          cond do
+            is_org -> "ACCEPTED"
+            is_binary(status) and status != "" -> status
+            true -> "NEEDS-ACTION"
+          end
+
+        rsvp_val = if is_org, do: "FALSE", else: "TRUE"
+
+        "ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=#{partstat};RSVP=#{rsvp_val}#{cn_param}:mailto:#{email}"
       end)
 
     organizer_lines ++ attendee_lines

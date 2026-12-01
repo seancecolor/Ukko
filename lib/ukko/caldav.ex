@@ -5,7 +5,8 @@ defmodule Ukko.CalDAV do
 
   alias Ukko.{FastCache, ICal}
 
-  @caldav_soft_ttl_seconds 45
+  @caldav_soft_ttl_seconds 20
+  @caldav_max_stale_seconds 60
 
   @doc """
   Fetches calendar events between `start_iso` and `end_iso` (optional), backed by
@@ -19,7 +20,8 @@ defmodule Ukko.CalDAV do
            FastCache.caldav_key(),
            @caldav_soft_ttl_seconds,
            force_refresh,
-           &fetch_all_parsed_calendars/0
+           &fetch_all_parsed_calendars/0,
+           max_stale_seconds: @caldav_max_stale_seconds
          ) do
       {:ok, parsed_calendars} ->
         events =
@@ -47,29 +49,55 @@ defmodule Ukko.CalDAV do
     with {:ok, cfg} <- get_config() do
       xml_body = build_report_xml(nil, nil)
 
-      case Req.request(
-             method: "REPORT",
-             url: cfg.url,
-             auth: {:basic, "#{cfg.user}:#{cfg.pass}"},
-             headers: [
-               {"depth", "1"},
-               {"content-type", "application/xml; charset=utf-8"}
-             ],
-             body: xml_body,
-             decode_body: false,
-             receive_timeout: 30_000,
-             connect_options: [timeout: 15_000],
-             retry: :transient,
-             max_retries: 2
-           ) do
+      itip_task = Task.async(fn -> fetch_itip_inbox_ics_blobs(cfg) end)
+      jmap_task = Task.async(fn -> fetch_jmap_reply_ics_blobs(cfg) end)
+
+      report_res =
+        Req.request(
+          method: "REPORT",
+          url: cfg.url,
+          auth: {:basic, "#{cfg.user}:#{cfg.pass}"},
+          headers: [
+            {"depth", "1"},
+            {"content-type", "application/xml; charset=utf-8"}
+          ],
+          body: xml_body,
+          decode_body: false,
+          receive_timeout: 30_000,
+          connect_options: [timeout: 15_000],
+          retry: :transient,
+          max_retries: 2
+        )
+
+      itip_blobs =
+        case Task.yield(itip_task, 6_000) || Task.shutdown(itip_task) do
+          {:ok, list} when is_list(list) -> list
+          _ -> []
+        end
+
+      jmap_blobs =
+        case Task.yield(jmap_task, 6_000) || Task.shutdown(jmap_task) do
+          {:ok, list} when is_list(list) -> list
+          _ -> []
+        end
+
+      case report_res do
         {:ok, %Req.Response{status: status, body: body}} when status in [200, 207] ->
           xml_str = to_string(body)
-          resources_map = build_uid_resources_index(xml_str, cfg.url)
+          reply_index = ICal.parse_itip_replies(itip_blobs ++ jmap_blobs)
+          FastCache.put_itip_replies(reply_index)
+
+          raw_resources_map = build_uid_resources_index(xml_str, cfg.url)
+          combined_ics = build_combined_ics(xml_str)
+          raw_parsed_cal = ICal.parse_calendar_data(combined_ics)
+
+          {{_vtz, raw_vevents, _overrides} = merged_cal, repaired_by_uid} =
+            ICal.merge_itip_replies_into_parsed(raw_parsed_cal, reply_index)
+
+          resources_map = apply_repairs_to_resources_map(raw_resources_map, repaired_by_uid, cfg)
           FastCache.put_caldav_resources(resources_map)
 
-          combined_ics = build_combined_ics(xml_str)
-          {_vtz, raw_vevents, _overrides} = parsed_cal = ICal.parse_calendar_data(combined_ics)
-          parsed_calendars = if raw_vevents == [], do: [], else: [parsed_cal]
+          parsed_calendars = if raw_vevents == [], do: [], else: [merged_cal]
 
           {:ok, parsed_calendars}
 
@@ -84,22 +112,276 @@ defmodule Ukko.CalDAV do
     e -> {:error, {:exception, Exception.message(e)}}
   end
 
+  defp apply_repairs_to_resources_map(resources_map, repaired_by_uid, _cfg)
+       when map_size(repaired_by_uid) == 0 do
+    resources_map
+  end
+
+  defp apply_repairs_to_resources_map(resources_map, repaired_by_uid, cfg) do
+    {updated_map, persist_jobs} =
+      Enum.reduce(repaired_by_uid, {resources_map, []}, fn {uid, status_by_email}, {acc_map, jobs} ->
+        case Map.get(acc_map, uid) do
+          [primary | rest] ->
+            patched_ics = ICal.patch_ics_partstat(primary.ics, status_by_email)
+
+            if patched_ics != primary.ics do
+              next_primary = %{primary | ics: patched_ics}
+              {Map.put(acc_map, uid, [next_primary | rest]), [{primary.url, patched_ics} | jobs]}
+            else
+              {acc_map, jobs}
+            end
+
+          _ ->
+            {acc_map, jobs}
+        end
+      end)
+
+    if persist_jobs != [] do
+      # Silently heal stale PARTSTAT=NEEDS-ACTION on CalDAV (Schedule-Reply: F avoids re-emailing invitees)
+      Task.start(fn ->
+        Enum.each(persist_jobs, fn {url, patched_ics} ->
+          _ =
+            Req.put(url,
+              auth: {:basic, "#{cfg.user}:#{cfg.pass}"},
+              headers: [
+                {"content-type", "text/calendar; charset=utf-8"},
+                {"schedule-reply", "F"}
+              ],
+              body: patched_ics,
+              decode_body: false,
+              receive_timeout: 15_000
+            )
+        end)
+      end)
+    end
+
+    updated_map
+  end
+
+  defp fetch_itip_inbox_ics_blobs(cfg) do
+    case derive_itip_inbox_url(cfg.url, cfg.user) do
+      nil ->
+        []
+
+      inbox_url ->
+        propfind_xml = """
+        <?xml version="1.0" encoding="utf-8" ?>
+        <D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+          <D:prop>
+            <D:getetag/>
+            <C:calendar-data/>
+          </D:prop>
+        </D:propfind>
+        """
+
+        case Req.request(
+               method: "PROPFIND",
+               url: inbox_url,
+               auth: {:basic, "#{cfg.user}:#{cfg.pass}"},
+               headers: [
+                 {"depth", "1"},
+                 {"content-type", "application/xml; charset=utf-8"}
+               ],
+               body: propfind_xml,
+               decode_body: false,
+               receive_timeout: 5_500,
+               connect_options: [timeout: 4_000]
+             ) do
+          {:ok, %Req.Response{status: status, body: body}} when status in [200, 207] ->
+            body
+            |> to_string()
+            |> FastCache.extract_xml_tag_bodies("calendar-data")
+            |> Enum.filter(&(String.trim(&1) != ""))
+
+          _ ->
+            []
+        end
+    end
+  rescue
+    _ -> []
+  end
+
+  defp derive_itip_inbox_url(caldav_url, user) when is_binary(caldav_url) do
+    uri = URI.parse(caldav_url)
+
+    cond do
+      is_nil(uri.scheme) or is_nil(uri.host) ->
+        nil
+
+      match = Regex.run(~r{^/dav/cal/([^/]+)/}, uri.path || "", capture: :all_but_first) ->
+        [principal_seg] = match
+        %URI{uri | path: "/dav/itip/#{principal_seg}/inbox/", query: nil, fragment: nil}
+        |> URI.to_string()
+
+      is_binary(user) and String.trim(user) != "" ->
+        encoded = URI.encode(String.trim(user), &URI.char_unreserved?/1)
+        %URI{uri | path: "/dav/itip/#{encoded}/inbox/", query: nil, fragment: nil}
+        |> URI.to_string()
+
+      true ->
+        nil
+    end
+  end
+
+  defp fetch_jmap_reply_ics_blobs(cfg) do
+    uri = URI.parse(cfg.url)
+
+    if is_nil(uri.scheme) or is_nil(uri.host) do
+      []
+    else
+      base_origin =
+        %URI{scheme: uri.scheme, host: uri.host, port: uri.port}
+        |> URI.to_string()
+
+      jmap_url = base_origin <> "/jmap/"
+      well_known_url = base_origin <> "/.well-known/jmap"
+
+      with {:ok, %Req.Response{status: 200, body: session}} when is_map(session) <-
+             Req.get(well_known_url,
+               auth: {:basic, "#{cfg.user}:#{cfg.pass}"},
+               receive_timeout: 4_000,
+               connect_options: [timeout: 3_000]
+             ),
+           account_id when is_binary(account_id) and account_id != "" <-
+             get_in(session, ["primaryAccounts", "urn:ietf:params:jmap:mail"]) do
+        api_url =
+          case session["apiUrl"] do
+            u when is_binary(u) and u != "" ->
+              if String.starts_with?(u, "http"), do: u, else: base_origin <> u
+
+            _ ->
+              jmap_url
+          end
+
+        query_payload = %{
+          "using" => ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+          "methodCalls" => [
+            [
+              "Email/query",
+              %{
+                "accountId" => account_id,
+                "filter" => %{
+                  "operator" => "OR",
+                  "conditions" => [
+                    %{"subject" => "Accepted:"},
+                    %{"subject" => "Declined:"},
+                    %{"subject" => "Tentative:"},
+                    %{"text" => "METHOD:REPLY"}
+                  ]
+                },
+                "sort" => [%{"property" => "receivedAt", "isAscending" => false}],
+                "limit" => 25
+              },
+              "q1"
+            ],
+            [
+              "Email/get",
+              %{
+                "accountId" => account_id,
+                "#ids" => %{"resultOf" => "q1", "name" => "Email/query", "path" => "/ids"},
+                "properties" => ["id", "bodyValues", "attachments"],
+                "fetchAllBodyValues" => true
+              },
+              "g1"
+            ]
+          ]
+        }
+
+        case Req.post(api_url,
+               auth: {:basic, "#{cfg.user}:#{cfg.pass}"},
+               json: query_payload,
+               receive_timeout: 5_000,
+               connect_options: [timeout: 3_000]
+             ) do
+          {:ok, %Req.Response{status: 200, body: %{"methodResponses" => responses}}} ->
+            extract_jmap_calendar_blobs(responses, base_origin, account_id, cfg)
+
+          _ ->
+            []
+        end
+      else
+        _ -> []
+      end
+    end
+  rescue
+    _ -> []
+  end
+
+  defp extract_jmap_calendar_blobs(responses, base_origin, account_id, cfg) when is_list(responses) do
+    Enum.flat_map(responses, fn
+      ["Email/get", %{"list" => emails}, _tag] when is_list(emails) ->
+        Enum.flat_map(emails, fn email ->
+          body_values = Map.get(email, "bodyValues") || %{}
+
+          inline_vals =
+            body_values
+            |> Map.values()
+            |> Enum.flat_map(fn
+              %{"value" => val} when is_binary(val) ->
+                if String.contains?(val, "BEGIN:VCALENDAR"), do: [val], else: []
+
+              _ ->
+                []
+            end)
+
+          if inline_vals != [] do
+            inline_vals
+          else
+            (Map.get(email, "attachments") || [])
+            |> Enum.filter(fn att ->
+              t = String.downcase(to_string(att["type"] || ""))
+              n = String.downcase(to_string(att["name"] || ""))
+              String.contains?(t, "calendar") or String.contains?(t, "ics") or String.ends_with?(n, ".ics")
+            end)
+            |> Enum.take(2)
+            |> Enum.flat_map(fn att ->
+              case att["blobId"] do
+                blob_id when is_binary(blob_id) and blob_id != "" ->
+                  dl_url = "#{base_origin}/jmap/download/#{account_id}/#{URI.encode(blob_id)}/reply.ics?accept=text/calendar"
+
+                  case Req.get(dl_url,
+                         auth: {:basic, "#{cfg.user}:#{cfg.pass}"},
+                         decode_body: false,
+                         receive_timeout: 3_500
+                       ) do
+                    {:ok, %Req.Response{status: 200, body: b}} ->
+                      s = to_string(b)
+                      if String.contains?(s, "BEGIN:VCALENDAR"), do: [s], else: []
+
+                    _ ->
+                      []
+                  end
+
+                _ ->
+                  []
+              end
+            end)
+          end
+        end)
+
+      _ ->
+        []
+    end)
+  end
+
+  defp extract_jmap_calendar_blobs(_, _, _, _), do: []
+
   @doc """
   Creates or updates a calendar event on the CalDAV server via `PUT <caldav_url><uid>.ics`.
   """
-  def put_event(%{uid: uid} = event_attrs) do
+  def put_event(%{uid: uid} = event_attrs, opts \\ []) do
     ics_payload = ICal.build_ics(event_attrs)
-    put_raw_ics(uid, ics_payload)
+    put_raw_ics(uid, ics_payload, opts)
   end
 
   @doc """
   Uploads a raw `.ics` payload to `<caldav_url><uid>.ics`.
   """
-  def put_raw_ics(uid, ics_payload) when is_binary(uid) and is_binary(ics_payload) do
+  def put_raw_ics(uid, ics_payload, opts \\ []) when is_binary(uid) and is_binary(ics_payload) do
     with {:ok, cfg} <- get_config() do
       event_url = build_event_url(cfg.url, uid)
 
-      case put_raw_ics_to_url(event_url, ics_payload, uid) do
+      case put_raw_ics_to_url(event_url, ics_payload, uid, opts) do
         :ok -> {:ok, uid}
         {:error, reason} -> {:error, reason}
       end
@@ -110,12 +392,14 @@ defmodule Ukko.CalDAV do
   Uploads a raw `.ics` payload directly to a resolved CalDAV resource URL and updates the
   in-memory ETS cache write-through so subsequent reads require zero cold `REPORT` round-trips.
   """
-  def put_raw_ics_to_url(resource_url, ics_payload, uid \\ nil)
+  def put_raw_ics_to_url(resource_url, ics_payload, uid \\ nil, opts \\ [])
       when is_binary(resource_url) and is_binary(ics_payload) do
     with {:ok, cfg} <- get_config() do
       is_internal_config =
         uid == "ukko-subscriptions-config" or
           String.contains?(resource_url, "ukko-subscriptions-config")
+
+      schedule_reply = Keyword.get(opts, :schedule_reply, true)
 
       put_headers =
         if is_internal_config do
@@ -123,7 +407,7 @@ defmodule Ukko.CalDAV do
         else
           [
             {"content-type", "text/calendar; charset=utf-8"},
-            {"schedule-reply", "T"}
+            {"schedule-reply", if(schedule_reply, do: "T", else: "F")}
           ]
         end
 
@@ -194,20 +478,46 @@ defmodule Ukko.CalDAV do
 
   @doc """
   Resolves a CalDAV event by `uid` in <0.1 ms from the warm ETS UID-to-resource index when
-  available, falling back to a direct `GET <caldav_url><uid>.ics` and `REPORT` UID lookup only
-  on a cold cache miss.
+  available, or fetches live from CalDAV when `force_fresh: true` is passed (used before event
+  updates so recent client email RSVPs are never overwritten by a cached `.ics`).
   """
-  def get_event_resource(uid) when is_binary(uid) do
-    if uid != "ukko-subscriptions-config" do
-      case FastCache.get_caldav_uid_resources(uid) do
-        {:hit, [primary | rest]} ->
-          {:ok, %{url: primary.url, ics: primary.ics, duplicate_urls: Enum.map(rest, & &1.url)}}
+  def get_event_resource(uid, opts \\ []) when is_binary(uid) do
+    force_fresh = Keyword.get(opts, :force_fresh, false)
 
-        _ ->
-          get_event_resource_uncached(uid)
+    res =
+      if not force_fresh and uid != "ukko-subscriptions-config" do
+        case FastCache.get_caldav_uid_resources(uid) do
+          {:hit, [primary | rest]} ->
+            {:ok, %{url: primary.url, ics: primary.ics, duplicate_urls: Enum.map(rest, & &1.url)}}
+
+          _ ->
+            get_event_resource_uncached(uid)
+        end
+      else
+        get_event_resource_uncached(uid)
       end
-    else
-      get_event_resource_uncached(uid)
+
+    case res do
+      {:ok, %{ics: raw_ics} = found} when uid != "ukko-subscriptions-config" ->
+        reply_index = FastCache.get_itip_replies()
+
+        if map_size(reply_index) > 0 do
+          parsed_single = ICal.parse_calendar_data(raw_ics)
+          {_merged, repaired_by_uid} = ICal.merge_itip_replies_into_parsed(parsed_single, reply_index)
+
+          case Map.get(repaired_by_uid, uid) do
+            repairs when is_map(repairs) and map_size(repairs) > 0 ->
+              {:ok, %{found | ics: ICal.patch_ics_partstat(raw_ics, repairs)}}
+
+            _ ->
+              {:ok, found}
+          end
+        else
+          {:ok, found}
+        end
+
+      other ->
+        other
     end
   end
 
@@ -846,8 +1156,12 @@ defmodule Ukko.CalDAV do
       |> Enum.map(& &1.ics)
 
     combined_ics = build_combined_ics_from_blobs(ics_blobs)
-    {_vtz, raw_vevents, _overrides} = parsed_cal = ICal.parse_calendar_data(combined_ics)
-    parsed_calendars = if raw_vevents == [], do: [], else: [parsed_cal]
+    raw_parsed_cal = ICal.parse_calendar_data(combined_ics)
+    reply_index = FastCache.get_itip_replies()
+    {{_vtz, raw_vevents, _overrides} = merged_cal, _repairs} =
+      ICal.merge_itip_replies_into_parsed(raw_parsed_cal, reply_index)
+
+    parsed_calendars = if raw_vevents == [], do: [], else: [merged_cal]
     FastCache.put_direct(FastCache.caldav_key(), parsed_calendars, @caldav_soft_ttl_seconds)
   end
 

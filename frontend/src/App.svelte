@@ -67,6 +67,7 @@
   let currentRange = { start: null, end: null };
   let loadedHorizon = { startMs: 0, endMs: 0 };
   let initialSyncDone = false;
+  let lastServerSyncAt = 0;
   let eventsFetchSeq = 0;
   let eventsAbortController = null;
 
@@ -96,7 +97,7 @@
       : '';
 
   // App version state
-  let appVersion = '1.0.4';
+  let appVersion = '1.0.5';
 
   // Mobile detection & layout state (iPhone / Firefox iOS FxiOS / responsive viewport)
   function checkIsMobileEnv() {
@@ -257,13 +258,31 @@
     }
   }
 
+  function syncIfStaleOnFocus() {
+    if (
+      authenticated &&
+      !loadingEvents &&
+      pendingMutations === 0 &&
+      Date.now() - lastServerSyncAt > 15_000
+    ) {
+      fetchEvents(null, null, { force: true, serverRefresh: true, silent: true });
+    }
+  }
+
   function handleVisibilityChange() {
     if (typeof document === 'undefined') return;
     if (document.hidden) {
       stopAsciiAnimation();
-    } else if (!asciiTimerId) {
-      scheduleAsciiTick(120);
+    } else {
+      if (!asciiTimerId) {
+        scheduleAsciiTick(120);
+      }
+      syncIfStaleOnFocus();
     }
+  }
+
+  function handleWindowFocus() {
+    syncIfStaleOnFocus();
   }
 
   // CardDAV contacts & attendee autocomplete state
@@ -1022,7 +1041,12 @@
   }
 
   function buildOptimisticMappedEvent(uid, payload, isAllDay, opts = {}) {
-    const { isRecurring = Boolean(payload.rrule), recurrenceId = '', pendingSave = false } = opts;
+    const {
+      isRecurring = Boolean(payload.rrule),
+      recurrenceId = '',
+      pendingSave = false,
+      resetAttendees = false
+    } = opts;
     const optimisticLoc =
       payload.create_zoom && !payload.location
         ? 'Generating Zoom meeting...'
@@ -1032,8 +1056,13 @@
         ? buildMapQuestUrl(optimisticLoc, payload.location_url || '')
         : '';
     const pendingAttendees = (payload.attendees || []).map((a) => ({
-      ...a,
-      status: 'NEEDS-ACTION'
+      name: a.name || '',
+      email: a.email,
+      status: a.manual_status
+        ? a.status || 'NEEDS-ACTION'
+        : resetAttendees
+          ? 'NEEDS-ACTION'
+          : a.status || 'NEEDS-ACTION'
     }));
 
     const mapped = mapApiEvents([
@@ -1081,7 +1110,8 @@
 
   async function fetchEvents(rangeStart, rangeEnd, opts = {}) {
     if (!authenticated) return;
-    const { force = false, serverRefresh = false } = opts;
+    const { force = false, serverRefresh = false, silent = false } = opts;
+    const effectiveServerRefresh = serverRefresh || !initialSyncDone;
 
     const rawStart = rangeStart || currentRange.start;
     const rawEnd = rangeEnd || currentRange.end;
@@ -1091,7 +1121,7 @@
     // Instant client-side navigation when requested window is already inside our ±90-day horizon
     if (
       !force &&
-      !serverRefresh &&
+      !effectiveServerRefresh &&
       initialSyncDone &&
       !Number.isNaN(reqStartMs) &&
       !Number.isNaN(reqEndMs) &&
@@ -1119,13 +1149,15 @@
     eventsAbortController = controller;
     const seq = ++eventsFetchSeq;
 
-    loadingEvents = true;
-    bannerError = '';
+    if (!silent) {
+      loadingEvents = true;
+      bannerError = '';
+    }
 
     const params = new URLSearchParams();
     params.set('start', new Date(fetchStartMs).toISOString());
     params.set('end', new Date(fetchEndMs).toISOString());
-    if (serverRefresh) {
+    if (effectiveServerRefresh) {
       params.set('refresh', '1');
     }
 
@@ -1148,7 +1180,9 @@
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        bannerError = formatApiError(data, 'Failed to load calendar events.', res.status);
+        if (!silent) {
+          bannerError = formatApiError(data, 'Failed to load calendar events.', res.status);
+        }
         return;
       }
 
@@ -1156,7 +1190,35 @@
       events = mapApiEvents(rawItems);
       loadedHorizon = { startMs: fetchStartMs, endMs: fetchEndMs };
       initialSyncDone = true;
+      lastServerSyncAt = Date.now();
       persistCachedEvents(rawItems);
+
+      if (selectedEvent?.uid) {
+        const selRec = selectedEvent.recurrenceId || '';
+        const refreshed = events.find((ev) => {
+          const u = ev.extendedProps?.uid || ev.id;
+          if (u !== selectedEvent.uid) return false;
+          if (selRec && ev.extendedProps?.recurrenceId) {
+            return ev.extendedProps.recurrenceId === selRec;
+          }
+          return true;
+        });
+        if (refreshed) {
+          selectedEvent = {
+            ...selectedEvent,
+            title: refreshed.title,
+            start: refreshed.start,
+            end: refreshed.end,
+            location: refreshed.extendedProps?.location || '',
+            locationUrl: sanitizeMapQuestUrl(refreshed.extendedProps?.locationUrl || ''),
+            description: refreshed.extendedProps?.description || '',
+            organizer: refreshed.extendedProps?.organizer || null,
+            attendees: Array.isArray(refreshed.extendedProps?.attendees)
+              ? refreshed.extendedProps.attendees
+              : []
+          };
+        }
+      }
 
       if (calendar) {
         calendar.setOption('events', events);
@@ -1164,7 +1226,7 @@
       checkUpcomingNotifications();
     } catch (err) {
       if (err?.name === 'AbortError') return;
-      if (seq === eventsFetchSeq) {
+      if (seq === eventsFetchSeq && !silent) {
         bannerError = 'Network error while fetching calendar events.';
       }
     } finally {
@@ -1608,6 +1670,29 @@
     if (s === 'DECLINED') return 'Declined';
     if (s === 'TENTATIVE') return 'Tentative';
     return 'Pending';
+  }
+
+  function nextAttendeeStatus(status) {
+    const s = (status || 'NEEDS-ACTION').toUpperCase();
+    if (s === 'NEEDS-ACTION') return 'ACCEPTED';
+    if (s === 'ACCEPTED') return 'TENTATIVE';
+    if (s === 'TENTATIVE') return 'DECLINED';
+    return 'NEEDS-ACTION';
+  }
+
+  function cycleFormAttendeeStatus(email) {
+    const target = (email || '').toLowerCase();
+    eventForm = {
+      ...eventForm,
+      attendees: (eventForm.attendees || []).map((a) => {
+        if ((a.email || '').toLowerCase() !== target) return a;
+        return {
+          ...a,
+          status: nextAttendeeStatus(a.status),
+          manual_status: true
+        };
+      })
+    };
   }
 
   function sanitizeMapQuestUrl(rawUrl) {
@@ -2076,8 +2161,38 @@
     const targetUid = isEdit
       ? editingUid
       : `optimistic-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const existingItem = isEdit
+      ? events.find((item) => (item.extendedProps?.uid || item.id) === targetUid)
+      : null;
+    const scheduleChanged = (() => {
+      if (!isEdit || !existingItem) return true;
+      if ((composedRrule || '') !== (editingOriginalRrule || '')) return true;
+      if (isAllDay !== Boolean(existingItem.allDay || existingItem.extendedProps?.allDay)) return true;
+      if (isAllDay) {
+        const oldS =
+          existingItem.start instanceof Date
+            ? toLocalDateKey(existingItem.start)
+            : String(existingItem.start || '').slice(0, 10);
+        const oldE =
+          existingItem.end instanceof Date
+            ? toLocalDateKey(existingItem.end)
+            : String(existingItem.end || oldS).slice(0, 10);
+        return oldS !== startVal || oldE !== endVal;
+      }
+      const oldSMs = (
+        existingItem.start instanceof Date ? existingItem.start : new Date(existingItem.start)
+      ).getTime();
+      const oldEMs = (
+        existingItem.end instanceof Date ? existingItem.end : new Date(existingItem.end || existingItem.start)
+      ).getTime();
+      return (
+        Math.abs(new Date(startVal).getTime() - oldSMs) >= 60_000 ||
+        Math.abs(new Date(endVal).getTime() - oldEMs) >= 60_000
+      );
+    })();
     const optimisticItem = buildOptimisticMappedEvent(targetUid, payload, isAllDay, {
-      pendingSave: true
+      pendingSave: true,
+      resetAttendees: scheduleChanged
     });
 
     // Apply optimistic update and close modal immediately (<16ms perceived latency)
@@ -2420,6 +2535,115 @@
       color: ecEvent.extendedProps?.color || '#2563eb'
     };
     deleteError = '';
+
+    const hasPendingAttendee = (selectedEvent.attendees || []).some(
+      (a) => (a.status || 'NEEDS-ACTION').toUpperCase() === 'NEEDS-ACTION'
+    );
+    if (!selectedEvent.readOnly && hasPendingAttendee && Date.now() - lastServerSyncAt > 10_000) {
+      fetchEvents(null, null, { force: true, serverRefresh: true, silent: true });
+    }
+  }
+
+  async function handleToggleDetailAttendeeStatus(att) {
+    if (!selectedEvent?.uid || selectedEvent.readOnly || !att?.email) return;
+
+    const uid = selectedEvent.uid;
+    const targetLower = att.email.toLowerCase();
+    const nextStatus = nextAttendeeStatus(att.status);
+    const previousEvents = events;
+    const previousSelected = selectedEvent;
+
+    const updatedAttendees = (selectedEvent.attendees || []).map((a) =>
+      (a.email || '').toLowerCase() === targetLower
+        ? { ...a, status: nextStatus, manual_status: true }
+        : a
+    );
+
+    const cleanAttendeesForState = updatedAttendees.map(({ name, email, status }) => ({
+      name: name || '',
+      email,
+      status
+    }));
+
+    selectedEvent = {
+      ...selectedEvent,
+      attendees: cleanAttendeesForState
+    };
+
+    const selRec = selectedEvent.recurrenceId || '';
+    const nextEvents = events.map((item) => {
+      const itemUid = item.extendedProps?.uid || item.id;
+      if (itemUid !== uid) return item;
+      if (selectedEvent.isRecurring && selRec && item.extendedProps?.recurrenceId) {
+        if (item.extendedProps.recurrenceId !== selRec) return item;
+      }
+      return {
+        ...item,
+        extendedProps: {
+          ...item.extendedProps,
+          attendees: cleanAttendeesForState
+        }
+      };
+    });
+    commitOptimisticEvents(nextEvents);
+
+    const isAllDay = Boolean(selectedEvent.allDay);
+    const startVal = isAllDay
+      ? selectedEvent.start instanceof Date
+        ? toLocalDateKey(selectedEvent.start)
+        : String(selectedEvent.start || '').slice(0, 10)
+      : selectedEvent.start instanceof Date
+        ? selectedEvent.start.toISOString()
+        : String(selectedEvent.start || '');
+    const endVal = isAllDay
+      ? selectedEvent.end instanceof Date
+        ? toLocalDateKey(selectedEvent.end)
+        : String(selectedEvent.end || startVal).slice(0, 10)
+      : selectedEvent.end instanceof Date
+        ? selectedEvent.end.toISOString()
+        : String(selectedEvent.end || startVal);
+
+    const payload = {
+      title: selectedEvent.title,
+      start: startVal,
+      end: endVal,
+      timezone: getBrowserTimeZone(),
+      rrule: selectedEvent.rrule || '',
+      location: selectedEvent.location || '',
+      location_url: selectedEvent.locationUrl || '',
+      description: selectedEvent.description || '',
+      attendees: updatedAttendees,
+      suppress_invite_reply: true,
+      ...(selectedEvent.isRecurring
+        ? { edit_scope: 'single', recurrence_id: selRec || startVal }
+        : {})
+    };
+
+    pendingMutations += 1;
+    try {
+      const res = await fetch(`/api/events/${encodeURIComponent(uid)}`, {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: authHeaders({
+          'Content-Type': 'application/json',
+          Accept: 'application/json'
+        }),
+        body: JSON.stringify(payload)
+      });
+
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        selectedEvent = previousSelected;
+        commitOptimisticEvents(previousEvents);
+        deleteError = formatApiError(data, 'Failed to update RSVP status.', res.status);
+      }
+    } catch {
+      selectedEvent = previousSelected;
+      commitOptimisticEvents(previousEvents);
+      deleteError = 'Network error while updating RSVP status.';
+    } finally {
+      pendingMutations = Math.max(0, pendingMutations - 1);
+    }
   }
 
   function closeEventDetails() {
@@ -2849,12 +3073,13 @@
     reminderIntervalId = setInterval(() => {
       checkUpcomingNotifications();
     }, 5 * 60_000);
-    // Refresh events in the background every 10 minutes while the tab is open
+    // Refresh events & attendee RSVPs in the background every 2 minutes while the tab is visible
     backgroundSyncIntervalId = setInterval(() => {
-      if (authenticated && !loadingEvents) {
-        fetchEvents(null, null, { force: true });
+      const tabVisible = typeof document === 'undefined' || !document.hidden;
+      if (authenticated && !loadingEvents && pendingMutations === 0 && tabVisible) {
+        fetchEvents(null, null, { force: true, serverRefresh: true, silent: true });
       }
-    }, 10 * 60_000);
+    }, 2 * 60_000);
   }
 
   function stopNotificationTimers() {
@@ -3013,6 +3238,9 @@
         mobileMediaQuery.addEventListener?.('change', handleMobileViewportChange);
       }
     }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', handleWindowFocus);
+    }
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', handleVisibilityChange);
     }
@@ -3035,6 +3263,9 @@
         mobileMediaQuery.removeEventListener?.('change', handleMobileViewportChange);
         mobileMediaQuery = null;
       }
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('focus', handleWindowFocus);
     }
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -4043,11 +4274,15 @@
                         {att.email}
                       {/if}
                     </span>
-                    <span
-                      class="attendee-chip-status status-{(att.status || 'NEEDS-ACTION').toLowerCase()}"
+                    <button
+                      type="button"
+                      class="attendee-chip-status attendee-status-interactive status-{(att.status || 'NEEDS-ACTION').toLowerCase()}"
+                      on:click={() => cycleFormAttendeeStatus(att.email)}
+                      disabled={savingEvent}
+                      title="Click to cycle RSVP status (Pending → Accepted → Tentative → Declined)"
                     >
                       {formatAttendeeStatus(att.status)}
-                    </span>
+                    </button>
                     <button
                       type="button"
                       class="attendee-chip-remove"
@@ -4062,7 +4297,7 @@
               </div>
               {#if editingUid}
                 <small class="field-hint attendee-pending-note">
-                  Changing event details marks invitees as Pending until they accept the update.
+                  Click any status badge to manually set Accepted/Tentative/Declined. Changing the event date or time re-requests confirmation.
                 </small>
               {/if}
             {/if}
@@ -4249,11 +4484,22 @@
                         <span class="detail-attendee-name">{att.email}</span>
                       {/if}
                     </div>
-                    <span
-                      class="attendee-status-badge status-{(att.status || 'NEEDS-ACTION').toLowerCase()}"
-                    >
-                      {formatAttendeeStatus(att.status)}
-                    </span>
+                    {#if !selectedEvent.readOnly}
+                      <button
+                        type="button"
+                        class="attendee-status-badge attendee-status-interactive status-{(att.status || 'NEEDS-ACTION').toLowerCase()}"
+                        on:click={() => handleToggleDetailAttendeeStatus(att)}
+                        title="Click to change RSVP status (e.g. if confirmed by email or text)"
+                      >
+                        {formatAttendeeStatus(att.status)}
+                      </button>
+                    {:else}
+                      <span
+                        class="attendee-status-badge status-{(att.status || 'NEEDS-ACTION').toLowerCase()}"
+                      >
+                        {formatAttendeeStatus(att.status)}
+                      </span>
+                    {/if}
                   </li>
                 {/each}
               </ul>
@@ -5617,6 +5863,23 @@
     font-weight: 600;
     padding: 0.08rem 0.4rem;
     border-radius: 999px;
+  }
+
+  .attendee-status-interactive {
+    border: 1px solid transparent;
+    cursor: pointer;
+    font-family: inherit;
+    line-height: 1.3;
+    transition: transform 0.1s ease, filter 0.12s ease, border-color 0.12s ease;
+  }
+
+  .attendee-status-interactive:hover:not(:disabled) {
+    filter: brightness(1.08);
+    border-color: currentColor;
+  }
+
+  .attendee-status-interactive:active:not(:disabled) {
+    transform: scale(0.96);
   }
 
   .attendee-pending-note {

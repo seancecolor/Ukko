@@ -5,7 +5,7 @@ defmodule UkkoWeb.HealthController do
     version =
       case Application.spec(:ukko, :vsn) do
         vsn when is_list(vsn) -> List.to_string(vsn)
-        _ -> "1.0.4"
+        _ -> "1.0.5"
       end
 
     conn
